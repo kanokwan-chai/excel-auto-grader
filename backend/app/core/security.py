@@ -30,7 +30,7 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         return False
 
 
-def create_access_token(subject: str, email: str, expires_minutes: int = 60 * 24) -> str:
+def create_access_token(subject: str, email: str, expires_minutes: int = 60 * 24 * 7) -> str:
     now = datetime.now(timezone.utc)
     payload = {
         "sub": str(subject),

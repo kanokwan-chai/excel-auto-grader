@@ -100,7 +100,24 @@ export async function apiRequest<T>(
       // ignore parse failure
     }
     if (res.status === 401 && typeof window !== "undefined") {
-      setSessionToken(null);
+      // Do NOT log the teacher out of the web app when a Google Classroom OAuth token expires/revokes!
+      const isGoogleTokenErr =
+        /ถูกยกเลิกสิทธิ์|สิทธิ์การเข้าถึงของบัญชี|ต่ออายุ Token|Refresh Token|GoogleAPIError|invalid_grant/i.test(
+          msg
+        );
+      if (!isGoogleTokenErr) {
+        setSessionToken(null);
+        const currentPath = window.location.pathname;
+        if (
+          !path.startsWith("/auth/login") &&
+          !path.startsWith("/auth/register") &&
+          !currentPath.startsWith("/login") &&
+          !currentPath.startsWith("/register") &&
+          !currentPath.startsWith("/forgot-password")
+        ) {
+          window.location.replace("/login");
+        }
+      }
     }
     throw new ApiError(msg, res.status);
   }
