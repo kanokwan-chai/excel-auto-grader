@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from openpyxl.utils import range_boundaries
@@ -307,6 +308,59 @@ def check_formula_item(
     )
 
 
+def _matches_formula_pattern(formula: str, pattern_name: str) -> bool:
+    """Match position-independent formula patterns for flexible/row-shifted sheets."""
+    clean = re.sub(r"\s+", "", formula).upper().replace("$", "")
+    if not clean.startswith("="):
+        return False
+
+    if pattern_name == "cell_multiply":
+        if re.search(r"(\*(7%|0?\.07|7/100|\(7/100\))|(7%|0?\.07)\*)", clean):
+            return False
+        return bool(
+            re.search(r"[A-Z]+\d+\*[A-Z]+\d+", clean)
+            or re.search(r"PRODUCT\([A-Z]+\d+[:,][A-Z]+\d+\)", clean)
+        )
+
+    if pattern_name == "vat_7_percent":
+        return bool(re.search(r"(\*(7%|0?\.07|7/100|\(7/100\))|(7%|0?\.07)\*)", clean))
+
+    if pattern_name == "net_total":
+        if re.fullmatch(r"=(?:SUM\()?\(?[A-Z]+\d+\+[A-Z]+\d+\)?\)?", clean):
+            return True
+        if re.fullmatch(r"=SUM\([A-Z]+\d+,[A-Z]+\d+\)", clean):
+            return True
+        m = re.fullmatch(r"=SUM\(([A-Z]+)(\d+):([A-Z]+)(\d+)\)", clean)
+        if m and m.group(1) == m.group(3) and abs(int(m.group(4)) - int(m.group(2))) == 1:
+            return True
+        if re.search(r"(\*(1\.07|107%)|(1\.07|107%)\*)", clean):
+            return True
+        return False
+
+    if pattern_name == "subtotal_sum":
+        m = re.fullmatch(r"=SUM\(([A-Z]+)(\d+):([A-Z]+)(\d+)\)", clean)
+        if m:
+            if m.group(1) == m.group(3) and abs(int(m.group(4)) - int(m.group(2))) >= 2:
+                return True
+            if m.group(1) != m.group(3):
+                return True
+        if clean.startswith("=SUM(") and clean.count(",") >= 2:
+            return True
+        if is_pure_addition_formula(formula) and clean.count("+") >= 2:
+            return True
+        return False
+
+    return False
+
+
+_PATTERN_LABELS_TH: dict[str, tuple[str, str]] = {
+    "cell_multiply": ("สูตรคูณคำนวณราคารวมต่อรายการ (เช่น =C14*D14)", "ใช้สูตรคูณราคา x จำนวน เช่น =C14*D14"),
+    "vat_7_percent": ("สูตรคำนวณภาษีมูลค่าเพิ่ม 7% (เช่น =E20*7% หรือ =E20*0.07)", "ใช้สูตรคูณ 7% เช่น =E20*7% หรือ =E20*0.07"),
+    "net_total": ("สูตรคำนวณยอดรวมสุทธิ (เช่น =E20+E21 หรือ =SUM(E20:E21))", "ใช้สูตรบวกยอดก่อนภาษีกับภาษี เช่น =E20+E21"),
+    "subtotal_sum": ("สูตร SUM รวมยอดก่อนภาษี (เช่น =SUM(E14:E18))", "ใช้สูตร =SUM(...) รวมรายการสินค้าทั้งหมด"),
+}
+
+
 def _check_formula_auto_detect(
     item: RubricItemConfig,
     student_formula_wb: Workbook,
@@ -314,18 +368,23 @@ def _check_formula_auto_detect(
 ) -> RubricItemResult:
     """
     Auto-detect mode when teacher does not specify sheet/cell/expected formula manually:
-    - If a reference workbook is attached: scan ALL sheets of the reference workbook for cells using
+    - If `formula_pattern`, `formula_regex`, or `allow_any_position` is set: scan student's entire workbook
+      position-independently (so row shifts by 1-2 rows never cause false deductions).
+    - Else if a reference workbook is attached: scan ALL sheets of the reference workbook for cells using
       `required_functions` (or all formulas if none specified) and verify every matching cell in student's workbook.
-    - If no reference workbook is attached: scan ALL sheets of the student's workbook to verify that
-      the required function(s) are genuinely used as Excel formulas.
+    - Else: scan ALL sheets of the student's workbook to verify that required function(s) are genuinely used.
     """
     cfg: dict[str, Any] = item.rule_config or {}
     required_funcs = [f.upper() for f in cfg.get("required_functions", [])]
     strict_ref = bool(cfg.get("strict_reference_mode", False))
     require_abs = bool(cfg.get("require_absolute_reference", False))
+    formula_pattern = str(cfg.get("formula_pattern") or "").strip().lower()
+    formula_regex = str(cfg.get("formula_regex") or "").strip()
+    allow_any_position = bool(cfg.get("allow_any_position", False))
+    min_matches = max(1, int(cfg.get("min_matches", 1)))
 
     # Case 1: Reference workbook attached -> auto-discover all target cells from reference file
-    if reference_formula_wb is not None:
+    if reference_formula_wb is not None and not formula_pattern and not formula_regex and not allow_any_position:
         discovered: list[tuple[str, str, str]] = []  # (sheet_name, coord, expected_formula)
         for sname in reference_formula_wb.sheetnames:
             rws = reference_formula_wb[sname]
@@ -435,7 +494,7 @@ def _check_formula_auto_detect(
                 errors=errors,
             )
 
-    # Case 2: No reference file (or function not in reference) -> scan student's entire workbook
+    # Case 2: Position-independent auto-scan across student's entire workbook
     strict_func = bool(cfg.get("strict_function_required", False))
     found_cells: list[tuple[str, str, str]] = []
     for sname in student_formula_wb.sheetnames:
@@ -444,15 +503,27 @@ def _check_formula_auto_detect(
             for c in range(1, min(ws.max_column or 0, 50) + 1):
                 val = ws.cell(row=r, column=c).value
                 if isinstance(val, str) and val.strip().startswith("="):
-                    analysis = analyze_formula(val)
-                    if not required_funcs or any(
-                        fn in analysis.functions
-                        or (fn == "SUM" and not strict_func and is_pure_addition_formula(val))
-                        for fn in required_funcs
-                    ):
-                        found_cells.append((sname, ws.cell(row=r, column=c).coordinate, val))
+                    if formula_pattern:
+                        if _matches_formula_pattern(val, formula_pattern):
+                            found_cells.append((sname, ws.cell(row=r, column=c).coordinate, val))
+                    elif formula_regex:
+                        if re.search(formula_regex, val, re.IGNORECASE):
+                            found_cells.append((sname, ws.cell(row=r, column=c).coordinate, val))
+                    else:
+                        analysis = analyze_formula(val)
+                        if not required_funcs or any(
+                            fn in analysis.functions
+                            or (fn == "SUM" and not strict_func and is_pure_addition_formula(val))
+                            for fn in required_funcs
+                        ):
+                            found_cells.append((sname, ws.cell(row=r, column=c).coordinate, val))
 
-    if found_cells:
+    pattern_desc, pattern_fix = _PATTERN_LABELS_TH.get(
+        formula_pattern,
+        (", ".join(required_funcs) if required_funcs else "สูตร Excel", f"ใช้สูตร ={required_funcs[0]}(...) ตามโจทย์ที่กำหนด" if required_funcs else "ใช้สูตร Excel ในการคำนวณ"),
+    )
+
+    if len(found_cells) >= min_matches:
         sample_loc = f"{found_cells[0][0]}!{found_cells[0][1]}"
         return RubricItemResult(
             rubric_item_id=item.id,
@@ -464,18 +535,46 @@ def _check_formula_auto_detect(
             max_points=item.max_points,
             passed=True,
             actual_formula=found_cells[0][2],
-            reason=f"พบการใช้สูตร {', '.join(required_funcs) or 'Excel'} ถูกต้องทั้งหมด {len(found_cells)} ตำแหน่ง (เช่น {sample_loc})",
-            evidence={"mode": "auto_student_scan", "found_count": len(found_cells)},
+            reason=f"พบการใช้{pattern_desc} ถูกต้องทั้งหมด {len(found_cells)} ตำแหน่ง (เช่น {sample_loc}: {found_cells[0][2]})",
+            evidence={"mode": "auto_student_scan", "found_count": len(found_cells), "min_matches": min_matches},
         )
 
-    fn_label = ", ".join(required_funcs) if required_funcs else "สูตร Excel"
+    if found_cells and len(found_cells) < min_matches:
+        sample_loc = f"{found_cells[0][0]}!{found_cells[0][1]}"
+        earned = round(item.max_points * (len(found_cells) / min_matches), 2) if (item.allow_partial_credit and not item.zero_on_error) else 0.0
+        err = GradingErrorRecord(
+            error_code="INCOMPLETE_FORMULA_COUNT",
+            severity="warning",
+            sheet_name=found_cells[0][0],
+            cell_reference=sample_loc,
+            message_th=f"พบ{pattern_desc} เพียง {len(found_cells)}/{min_matches} รายการ",
+            expected_detail=f"อย่างน้อย {min_matches} รายการ",
+            actual_detail=f"{len(found_cells)} รายการ (เช่น {found_cells[0][2]})",
+            fix_suggestion_th=pattern_fix,
+        )
+        return RubricItemResult(
+            rubric_item_id=item.id,
+            item_title=item.title,
+            category="formula",
+            target_cell=sample_loc,
+            earned_points=earned,
+            deducted_points=round(item.max_points - earned, 2),
+            max_points=item.max_points,
+            passed=False,
+            actual_formula=found_cells[0][2],
+            reason=err.message_th,
+            suggestion=pattern_fix,
+            evidence={"mode": "auto_student_scan", "found_count": len(found_cells), "min_matches": min_matches},
+            errors=[err],
+        )
+
     err = GradingErrorRecord(
         error_code="MISSING_REQUIRED_FUNCTION",
         severity="error",
-        message_th=f"ไม่พบการใช้ฟังก์ชัน {fn_label} ในไฟล์งานของนักเรียน",
-        expected_detail=f"ต้องมีสูตร {fn_label}",
-        actual_detail="ไม่พบสูตรในทุกแผ่นงาน",
-        fix_suggestion_th=f"ใช้สูตร ={required_funcs[0]}(...) ตามโจทย์ที่กำหนด" if required_funcs else "ใช้สูตร Excel ในการคำนวณ",
+        message_th=f"ไม่พบ{pattern_desc} ในไฟล์งานของนักเรียน",
+        expected_detail=f"ต้องมี{pattern_desc}",
+        actual_detail="ไม่พบสูตรที่ตรงเงื่อนไขในทุกแผ่นงาน",
+        fix_suggestion_th=pattern_fix,
     )
     return RubricItemResult(
         rubric_item_id=item.id,
