@@ -16,6 +16,19 @@ from excel_engine.formula_checker.normalizer import (
 from excel_engine.models import GradingErrorRecord, RubricItemConfig, RubricItemResult
 
 
+def _extract_formula_str(val: Any) -> str | None:
+    """Extract Excel formula text from either a plain string or openpyxl ArrayFormula object."""
+    if isinstance(val, str):
+        s = val.strip()
+        return s if s.startswith("=") else None
+    txt = getattr(val, "text", None)
+    if isinstance(txt, str):
+        s = txt.strip()
+        if s:
+            return s if s.startswith("=") else f"={s}"
+    return None
+
+
 def expand_cell_targets(target_cell: str) -> list[str]:
     """Expand 'D2' -> ['D2'], or 'D2:D5' -> ['D2', 'D3', 'D4', 'D5']."""
     if ":" not in target_cell:
@@ -106,14 +119,13 @@ def check_formula_item(
 
     for coord in targets:
         raw_val = ws[coord].value
-        actual_formula = raw_val if isinstance(raw_val, str) and raw_val.strip().startswith("=") else None
+        actual_formula = _extract_formula_str(raw_val)
 
         expected_by_cell = cfg.get("expected_formulas_by_cell") or {}
         expected_formula = expected_by_cell.get(coord) or cfg.get("expected_formula")
         if expected_formula is None and ref_ws is not None:
             ref_val = ref_ws[coord].value
-            if isinstance(ref_val, str) and ref_val.strip().startswith("="):
-                expected_formula = ref_val
+            expected_formula = _extract_formula_str(ref_val)
 
         actual_samples.append(actual_formula or f"(ค่าคงที่: {raw_val!r})")
         if expected_formula:
@@ -308,47 +320,128 @@ def check_formula_item(
     )
 
 
-def _matches_formula_pattern(formula: str, pattern_name: str) -> bool:
+_VAT_7_LITERAL_RE = re.compile(
+    r"(\*\(?0?\.07\)?|\*\(?7%\)?|\(?(?:0?\.07|7%)\)?\*|\*7/100|\*\(7/100\)|\*7\)/100|(?:7/100|\(7/100\))\*|/100\*7|PRODUCT\([^)]*(?:7%|0?\.07)[^)]*\))"
+)
+
+
+def _row_context_text(ws: Any, row: int | None, col: int | None) -> str:
+    """Collect text labels on the same row to understand row meaning (VAT, net total, etc.)."""
+    if ws is None or row is None:
+        return ""
+    parts: list[str] = []
+    max_c = min(int(getattr(ws, "max_column", 0) or 0), 20)
+    for cc in range(1, max_c + 1):
+        if col is not None and cc == col:
+            continue
+        v = ws.cell(row=row, column=cc).value
+        if isinstance(v, str) and not v.strip().startswith("="):
+            parts.append(v.strip().lower())
+    return " ".join(parts)
+
+
+def _references_vat_rate_cell(ws: Any, clean: str) -> bool:
+    """Return True if the formula multiplies by a cell whose literal value is 0.07 or '7%'."""
+    if ws is None or ("*" not in clean and "PRODUCT(" not in clean):
+        return False
+    refs = set(re.findall(r"\b([A-Z]{1,3}\d+)\b", clean))
+    for coord in refs:
+        try:
+            v = ws[coord].value
+        except Exception:
+            continue
+        if isinstance(v, (int, float)) and abs(float(v) - 0.07) < 1e-6:
+            return True
+        if isinstance(v, str) and re.fullmatch(r"\s*7(?:\.0+)?\s*%\s*", v):
+            return True
+    return False
+
+
+def _matches_formula_pattern(
+    formula: str,
+    pattern_name: str,
+    ws: Any = None,
+    row: int | None = None,
+    col: int | None = None,
+) -> bool:
     """Match position-independent formula patterns for flexible/row-shifted sheets."""
-    clean = re.sub(r"\s+", "", formula).upper().replace("$", "")
+    clean = re.sub(r"(?i)(?:_xlfn\.|_xlws\.|_xlpm\.)+", "", formula)
+    clean = re.sub(r"\s+", "", clean).upper().replace("$", "")
     if not clean.startswith("="):
         return False
 
+    row_lbl = _row_context_text(ws, row, col)
+    is_vat_row = ("ภาษี" in row_lbl or "vat" in row_lbl) and "ก่อนภาษี" not in row_lbl and "สุทธิ" not in row_lbl
+    is_net_row = ("สุทธิ" in row_lbl or "grandtotal" in row_lbl.replace(" ", "") or "nettotal" in row_lbl.replace(" ", ""))
+
     if pattern_name == "cell_multiply":
-        if re.search(r"(\*(7%|0?\.07|7/100|\(7/100\))|(7%|0?\.07)\*)", clean):
+        if _VAT_7_LITERAL_RE.search(clean) or is_vat_row or _references_vat_rate_cell(ws, clean):
             return False
         return bool(
-            re.search(r"[A-Z]+\d+\*[A-Z]+\d+", clean)
-            or re.search(r"PRODUCT\([A-Z]+\d+[:,][A-Z]+\d+\)", clean)
+            re.search(r"\(?[A-Z]{1,3}\d+\)?\*\(?[A-Z]{1,3}\d+\)?", clean)
+            or re.search(r"PRODUCT\([^)]*[A-Z]{1,3}\d+[^)]*[:,][^)]*[A-Z]{1,3}\d+", clean)
         )
 
     if pattern_name == "vat_7_percent":
-        return bool(re.search(r"(\*(7%|0?\.07|7/100|\(7/100\))|(7%|0?\.07)\*)", clean))
+        if _VAT_7_LITERAL_RE.search(clean):
+            return True
+        if _references_vat_rate_cell(ws, clean):
+            return True
+        if is_vat_row and ("*" in clean or "PRODUCT(" in clean or "/100" in clean):
+            return True
+        return False
 
     if pattern_name == "net_total":
-        if re.fullmatch(r"=(?:SUM\()?\(?[A-Z]+\d+\+[A-Z]+\d+\)?\)?", clean):
+        if "BAHTTEXT(" in clean:
+            return False
+        # E19+E20, (E20+E21), SUM(E20+E21), ROUND(E20+E21,2), IFERROR(E20+E21,0)
+        if re.search(r"\(?[A-Z]{1,3}\d+\)?\+\(?[A-Z]{1,3}\d+\)?", clean):
+            # Exclude 3+ cell pure subtotal additions like =E14+E15+E16+E17+E18 unless labeled net or has VAT/minus
+            if clean.count("+") == 1 or is_net_row or "-" in clean or _VAT_7_LITERAL_RE.search(clean):
+                return True
+        # SUM(E20,E21)
+        if re.search(r"SUM\([A-Z]{1,3}\d+,[A-Z]{1,3}\d+\)", clean):
             return True
-        if re.fullmatch(r"=SUM\([A-Z]+\d+,[A-Z]+\d+\)", clean):
+        # SUM(E19:E20) or SUM(E20:E21) — 2 adjacent rows (also inside ROUND/IFERROR)
+        for m in re.finditer(r"SUM\(([A-Z]{1,3})(\d+):([A-Z]{1,3})(\d+)\)", clean):
+            if m.group(1) == m.group(3) and abs(int(m.group(4)) - int(m.group(2))) == 1:
+                return True
+        # SUM(E14:E18)+E20 or E20+SUM(E14:E18)
+        if re.search(r"(SUM\([^)]+\)\+[A-Z]{1,3}\d+|[A-Z]{1,3}\d+\+SUM\([^)]+\))", clean):
             return True
-        m = re.fullmatch(r"=SUM\(([A-Z]+)(\d+):([A-Z]+)(\d+)\)", clean)
-        if m and m.group(1) == m.group(3) and abs(int(m.group(4)) - int(m.group(2))) == 1:
+        # E20+(E20*7%) / E20+E20*0.07 / E20*1.07 / E20*107% / E20*(1+7%)
+        if re.search(r"(\*(1\.07|107%|\(1\+(?:7%|0?\.07)\))|(1\.07|107%)\*)", clean):
             return True
-        if re.search(r"(\*(1\.07|107%)|(1\.07|107%)\*)", clean):
+        if "+" in clean and _VAT_7_LITERAL_RE.search(clean):
+            return True
+        # Row explicitly labeled รวมเงินสุทธิ / ยอดสุทธิ with a real addition/SUM/calculation formula
+        if is_net_row and ("+" in clean or "SUM(" in clean or "-" in clean or "*" in clean):
             return True
         return False
 
     if pattern_name == "subtotal_sum":
-        m = re.fullmatch(r"=SUM\(([A-Z]+)(\d+):([A-Z]+)(\d+)\)", clean)
-        if m:
+        if "BAHTTEXT(" in clean:
+            return False
+        if is_net_row and "ก่อนภาษี" not in row_lbl:
+            return False
+        # SUM(E14:E18) or SUBTOTAL(9,E14:E18) over >= 3 cells (also inside ROUND/IFERROR)
+        for m in re.finditer(r"(?:SUM|SUBTOTAL\(\d+,)\s*\(?([A-Z]{1,3})(\d+):([A-Z]{1,3})(\d+)\)?", clean):
             if m.group(1) == m.group(3) and abs(int(m.group(4)) - int(m.group(2))) >= 2:
                 return True
             if m.group(1) != m.group(3):
                 return True
-        if clean.startswith("=SUM(") and clean.count(",") >= 2:
-            return True
-        if is_pure_addition_formula(formula) and clean.count("+") >= 2:
+        # SUM(E14,E15,E16,...) with 3+ comma-separated cells
+        for m in re.finditer(r"SUM\(([^)]+)\)", clean):
+            if m.group(1).count(",") >= 2:
+                return True
+        # Pure or wrapped addition of 3+ cells: =E14+E15+E16+E17+E18
+        if len(re.findall(r"[A-Z]{1,3}\d+", clean)) >= 3 and clean.count("+") >= 2 and not _VAT_7_LITERAL_RE.search(clean):
             return True
         return False
+
+    if pattern_name == "date_time":
+        analysis = analyze_formula(formula)
+        return any(fn in analysis.functions for fn in ("NOW", "TODAY", "DATE"))
 
     return False
 
@@ -358,6 +451,7 @@ _PATTERN_LABELS_TH: dict[str, tuple[str, str]] = {
     "vat_7_percent": ("สูตรคำนวณภาษีมูลค่าเพิ่ม 7% (เช่น =E20*7% หรือ =E20*0.07)", "ใช้สูตรคูณ 7% เช่น =E20*7% หรือ =E20*0.07"),
     "net_total": ("สูตรคำนวณยอดรวมสุทธิ (เช่น =E20+E21 หรือ =SUM(E20:E21))", "ใช้สูตรบวกยอดก่อนภาษีกับภาษี เช่น =E20+E21"),
     "subtotal_sum": ("สูตร SUM รวมยอดก่อนภาษี (เช่น =SUM(E14:E18))", "ใช้สูตร =SUM(...) รวมรายการสินค้าทั้งหมด"),
+    "date_time": ("สูตรวันที่และเวลา (เช่น =NOW() หรือ =TODAY())", "ใช้สูตร =NOW() หรือ =TODAY()"),
 }
 
 
@@ -501,10 +595,10 @@ def _check_formula_auto_detect(
         ws = student_formula_wb[sname]
         for r in range(1, min(ws.max_row or 0, 500) + 1):
             for c in range(1, min(ws.max_column or 0, 50) + 1):
-                val = ws.cell(row=r, column=c).value
-                if isinstance(val, str) and val.strip().startswith("="):
+                val = _extract_formula_str(ws.cell(row=r, column=c).value)
+                if val:
                     if formula_pattern:
-                        if _matches_formula_pattern(val, formula_pattern):
+                        if _matches_formula_pattern(val, formula_pattern, ws=ws, row=r, col=c):
                             found_cells.append((sname, ws.cell(row=r, column=c).coordinate, val))
                     elif formula_regex:
                         if re.search(formula_regex, val, re.IGNORECASE):
@@ -514,6 +608,8 @@ def _check_formula_auto_detect(
                         if not required_funcs or any(
                             fn in analysis.functions
                             or (fn == "SUM" and not strict_func and is_pure_addition_formula(val))
+                            or (fn == "NOW" and not strict_func and ("TODAY" in analysis.functions or "DATE" in analysis.functions))
+                            or (fn == "TODAY" and not strict_func and "NOW" in analysis.functions)
                             for fn in required_funcs
                         ):
                             found_cells.append((sname, ws.cell(row=r, column=c).coordinate, val))
